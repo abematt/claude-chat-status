@@ -22,6 +22,7 @@ import {
   useRpc,
   useSidebarThreadDraft,
   useSidebarThreadRowStatus,
+  type ExperimentalBadge,
   type PluginSidebarThread,
   type PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
@@ -637,6 +638,11 @@ function ForMeCard({
     nav.toCompose({ projectId: worklogProjectId, focusPrompt: true });
     onNavigate();
   };
+  // New thread: bb's own compose screen, where you pick the project.
+  const newThread = () => {
+    nav.toCompose({ focusPrompt: true });
+    onNavigate();
+  };
   const today = threads.find((thread) => thread.id === worklog.todayThread);
   const collector = threads.find(
     (thread) => thread.id === worklog.collectorThread,
@@ -654,7 +660,8 @@ function ForMeCard({
       nav.toThread(today.id);
       onNavigate();
     } else {
-      if (worklog.hubUrl) window.open(worklog.hubUrl, "_blank", "noopener");
+      nav.toPluginPanel("hub");
+      onNavigate();
     }
   };
   const restless = new Date().getHours() >= 16 && total > done;
@@ -697,6 +704,7 @@ function ForMeCard({
           </span>
         ) : null}
       </button>
+      {/* The Hub has its own entry in bb's navigation (the "hub" nav panel). */}
       <div className="flex items-center gap-1.5">
         {worklogProjectId ? (
           <button type="button" onClick={ask} className={FM_BUTTON}>
@@ -704,12 +712,10 @@ function ForMeCard({
             Ask
           </button>
         ) : null}
-        {worklog.hubUrl ? (
-          <a href={worklog.hubUrl} target="_blank" rel="noopener" className={FM_BUTTON}>
-            <Icon name="ListTodo" className="size-3.5" />
-            Hub
-          </a>
-        ) : null}
+        <button type="button" onClick={newThread} className={FM_BUTTON}>
+          <Icon name="SquarePen" className="size-3.5" />
+          New thread
+        </button>
       </div>
       <div className="px-1 text-[11px] tabular-nums text-muted-foreground">
         {total > 0 ? `${done}/${total} today` : `${worklog.counts.week ?? 0} this week`}
@@ -919,11 +925,14 @@ function TodayCard({
   data,
   active,
   onNavigate,
+  onDone,
 }: {
   thread: PluginSidebarThread;
   data: ListData;
   active: boolean;
   onNavigate: () => void;
+  /** Folds the card into Done; it returns if the thread runs again. */
+  onDone: () => void;
 }) {
   const chat = data.byThread[thread.id];
   const working =
@@ -955,7 +964,19 @@ function TodayCard({
         : undefined;
   const inFlight = edge === undefined && rank === 2;
   return (
-    <li>
+    <li className="group relative">
+      {/* Only a settled card can be put away; one in flight or waiting stays. */}
+      {rank === 3 ? (
+        <button
+          type="button"
+          onClick={onDone}
+          title="Done: fold into the Done group"
+          aria-label={`Mark ${thread.displayTitle} done`}
+          className="absolute right-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-md border border-border bg-card text-muted-foreground opacity-0 shadow-sm hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none group-hover:opacity-100"
+        >
+          <Icon name="Check" className="size-3.5" />
+        </button>
+      ) : null}
       <ThreadActionsContextMenu thread={actionTarget(thread)}>
         <a
           href={thread.href}
@@ -1035,16 +1056,30 @@ function EarlierRow({
   now,
   active,
   onNavigate,
+  onRestore,
 }: {
   thread: PluginSidebarThread;
   chat: Chat | undefined;
   now: number;
   active: boolean;
   onNavigate: () => void;
+  /** Set for rows in Done: puts the card back in Today. */
+  onRestore?: () => void;
 }) {
   const ran = lastRanAt(thread, chat);
   return (
-    <li>
+    <li className="group relative">
+      {onRestore ? (
+        <button
+          type="button"
+          onClick={onRestore}
+          title="Move back to Today"
+          aria-label={`Move ${thread.displayTitle} back to Today`}
+          className="absolute right-1.5 top-1/2 z-10 flex size-6 -translate-y-1/2 items-center justify-center rounded-md bg-accent text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none group-hover:opacity-100"
+        >
+          <Icon name="Undo2" className="size-3.5" />
+        </button>
+      ) : null}
       <ThreadActionsContextMenu thread={actionTarget(thread)}>
         <a
           href={thread.href}
@@ -1076,12 +1111,87 @@ const EARLIER_OPEN_KEY = "chat-status.earlier-open";
 /** Earlier rows drawn before "Show more". */
 const EARLIER_PAGE = 30;
 
-function readEarlierOpen(): boolean {
+/** The saved choice, or null when the user never toggled Earlier. */
+function readEarlierOpen(): boolean | null {
   try {
-    return localStorage.getItem(EARLIER_OPEN_KEY) === "1";
+    const saved = localStorage.getItem(EARLIER_OPEN_KEY);
+    return saved === "1" ? true : saved === "0" ? false : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+// ---- Done: today's cards folded away by hand, without archiving ----
+
+const DONE_KEY = "chat-status.done";
+/** Done marks older than this are dropped on load; the card is in Earlier by then. */
+const DONE_KEEP_SECONDS = 3 * 24 * 60 * 60;
+/** Slack for activity stamped a moment after the click (a read, a final event). */
+const DONE_SLACK_SECONDS = 5;
+
+/** Thread id → when it was marked done, in epoch seconds. */
+type DoneMarks = Record<string, number>;
+
+function readDone(): DoneMarks {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(DONE_KEY) ?? "{}");
+    if (parsed === null || typeof parsed !== "object") return {};
+    const cutoff = Date.now() / 1000 - DONE_KEEP_SECONDS;
+    const marks: DoneMarks = {};
+    for (const [id, at] of Object.entries(parsed)) {
+      if (typeof at === "number" && at >= cutoff) marks[id] = at;
+    }
+    return marks;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Done marks live in this window's storage, like the Earlier toggle. Marking a
+ * thread done only hides its card: the thread, its history and its folder stay
+ * exactly as they were.
+ */
+function useDone() {
+  const [done, setDone] = useState<DoneMarks>(readDone);
+  const save = (next: DoneMarks) => {
+    try {
+      localStorage.setItem(DONE_KEY, JSON.stringify(next));
+    } catch {
+      // private mode: the marks last until reload
+    }
+    return next;
+  };
+  const markDone = useCallback((id: string) => {
+    setDone((marks) => save({ ...marks, [id]: Date.now() / 1000 }));
+  }, []);
+  const unmarkDone = useCallback((id: string) => {
+    setDone((marks) => {
+      const { [id]: _dropped, ...rest } = marks;
+      return save(rest);
+    });
+  }, []);
+  return { done, markDone, unmarkDone };
+}
+
+/**
+ * Hidden while nothing has happened since it was marked. If the thread runs
+ * again, or needs you, it comes back into Today on its own.
+ */
+function isDone(
+  thread: PluginSidebarThread,
+  chat: Chat | undefined,
+  done: DoneMarks,
+): boolean {
+  const at = done[thread.id];
+  if (at === undefined || attentionRank(thread, chat) < 3) return false;
+  return lastRanAt(thread, chat) <= at + DONE_SLACK_SECONDS;
+}
+
+/** A check-in or collector run, as opposed to an Ask chat. */
+function isTrackerRun(thread: PluginSidebarThread): boolean {
+  const title = thread.displayTitle;
+  return title.startsWith("For me ·") || title.startsWith("Collector run");
 }
 
 function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
@@ -1089,8 +1199,10 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const { threads, projects, status } = experimental_useSidebarThreads();
   const worklog = useWorklog();
   const forMeThread = worklog?.todayThread ?? "";
-  // The tracker's chats (Ask, check-ins, collector) live in the "Worklog" project
-  // and are reached from the For me card, so the list leaves them out.
+  const collectorThread = worklog?.collectorThread ?? "";
+  // The tracker's chats live in the "Worklog" project. Check-ins and collector
+  // runs are reached from the For me card, so the list leaves them out; Ask
+  // chats are ordinary work and show in Today like any other thread.
   const worklogProjectId = useMemo(
     () => projects.find((project) => project.name === "Worklog")?.id ?? null,
     [projects],
@@ -1107,21 +1219,27 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const coarseNow = useNow(true, 30_000);
   const midnight = new Date(coarseNow * 1000).setHours(0, 0, 0, 0) / 1000;
 
-  const { today, earlier } = useMemo(() => {
+  const { done, markDone, unmarkDone } = useDone();
+
+  const { today, finished, earlier } = useMemo(() => {
     const today: PluginSidebarThread[] = [];
+    const finished: PluginSidebarThread[] = [];
     const earlier: PluginSidebarThread[] = [];
     for (const thread of threads) {
       if (
         thread.isHidden ||
         thread.isArchived ||
         thread.id === forMeThread ||
-        (worklogProjectId !== null && thread.projectId === worklogProjectId)
+        thread.id === collectorThread ||
+        (worklogProjectId !== null &&
+          thread.projectId === worklogProjectId &&
+          isTrackerRun(thread))
       )
         continue;
-      (isToday(thread, state.byThread[thread.id], midnight)
-        ? today
-        : earlier
-      ).push(thread);
+      const chat = state.byThread[thread.id];
+      if (!isToday(thread, chat, midnight)) earlier.push(thread);
+      else if (isDone(thread, chat, done)) finished.push(thread);
+      else today.push(thread);
     }
     const recency = (a: PluginSidebarThread, b: PluginSidebarThread) =>
       lastRanAt(b, state.byThread[b.id]) - lastRanAt(a, state.byThread[a.id]);
@@ -1130,9 +1248,19 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
         attentionRank(a, state.byThread[a.id]) -
           attentionRank(b, state.byThread[b.id]) || recency(a, b),
     );
+    finished.sort(recency);
     earlier.sort(recency);
-    return { today, earlier };
-  }, [threads, state.byThread, midnight, forMeThread, worklogProjectId]);
+    return { today, finished, earlier };
+  }, [
+    threads,
+    state.byThread,
+    midnight,
+    forMeThread,
+    collectorThread,
+    worklogProjectId,
+    done,
+  ]);
+  const [doneOpen, setDoneOpen] = useState(false);
 
   // Repos only for the cards; `state.chats` changes whenever a thread ran.
   const wanted = today
@@ -1157,18 +1285,18 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
 
   const [earlierOpen, setEarlierOpen] = useState(readEarlierOpen);
   const [earlierShown, setEarlierShown] = useState(EARLIER_PAGE);
+  // Until the user picks, Earlier starts open on a day with nothing in Today,
+  // so the sidebar is never blank. Once they toggle it, their choice wins.
+  const showEarlier = earlierOpen ?? today.length === 0;
   const toggleEarlier = () => {
-    setEarlierOpen((open) => {
-      try {
-        localStorage.setItem(EARLIER_OPEN_KEY, open ? "0" : "1");
-      } catch {
-        // private mode: the choice lasts until reload
-      }
-      return !open;
-    });
+    const next = !showEarlier;
+    try {
+      localStorage.setItem(EARLIER_OPEN_KEY, next ? "1" : "0");
+    } catch {
+      // private mode: the choice lasts until reload
+    }
+    setEarlierOpen(next);
   };
-  // With nothing today, the older threads are the list: never a blank sidebar.
-  const showEarlier = earlierOpen || today.length === 0;
   const data: ListData = {
     ...state,
     personalProjectIds,
@@ -1193,7 +1321,11 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
       </h2>
       {today.length === 0 ? (
         <p className="px-1 pb-1 text-xs text-muted-foreground">
-          {status === "loading" ? "Loading threads…" : "Nothing started today."}
+          {status === "loading"
+            ? "Loading threads…"
+            : finished.length > 0
+              ? "All done for today."
+              : "Nothing started today."}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -1204,9 +1336,42 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
               data={data}
               active={thread.id === activeThreadId}
               onNavigate={onNavigate}
+              onDone={() => markDone(thread.id)}
             />
           ))}
         </ul>
+      )}
+      {finished.length === 0 ? null : (
+        <>
+          <button
+            type="button"
+            onClick={() => setDoneOpen((open) => !open)}
+            aria-expanded={doneOpen}
+            className="mt-2 flex items-center gap-1 rounded-md px-1 py-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
+          >
+            <Icon
+              name="ChevronRight"
+              className={cn("size-3 transition-transform", doneOpen && "rotate-90")}
+            />
+            Done
+            <span className="tabular-nums opacity-70">{finished.length}</span>
+          </button>
+          {doneOpen ? (
+            <ul className="flex flex-col">
+              {finished.map((thread) => (
+                <EarlierRow
+                  key={thread.id}
+                  thread={thread}
+                  chat={state.byThread[thread.id]}
+                  now={coarseNow}
+                  active={thread.id === activeThreadId}
+                  onNavigate={onNavigate}
+                  onRestore={() => unmarkDone(thread.id)}
+                />
+              ))}
+            </ul>
+          ) : null}
+        </>
       )}
       {earlier.length === 0 ? null : (
         <>
@@ -1214,8 +1379,7 @@ function TodayList({ activeThreadId, onNavigate }: PluginThreadListProps) {
             type="button"
             onClick={toggleEarlier}
             aria-expanded={showEarlier}
-            disabled={today.length === 0}
-            className="mt-3 flex items-center gap-1 rounded-md px-1 py-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:text-foreground focus-visible:outline-none disabled:hover:text-muted-foreground"
+            className="mt-3 flex items-center gap-1 rounded-md px-1 py-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
           >
             <Icon
               name="ChevronRight"
@@ -1359,7 +1523,55 @@ function OtherChats() {
   );
 }
 
+// ---- the Hub: the tracker's page as a bb destination ----
+
+/**
+ * The hub page served by `worklog hub ensure`, shown in place. hub/server.py
+ * stays the one implementation; this panel only frames it.
+ */
+function HubPanel() {
+  const worklog = useWorklog();
+  if (worklog === null) {
+    return <p className="p-6 text-sm text-muted-foreground">Loading the hub…</p>;
+  }
+  if (!worklog.available || !worklog.hubUrl) {
+    return (
+      <p className="p-6 text-sm text-muted-foreground">
+        The hub isn't running. Run <code>worklog hub ensure</code> and reopen.
+      </p>
+    );
+  }
+  return (
+    <iframe
+      title="Worklog hub"
+      src={worklog.hubUrl}
+      className="h-full min-h-[calc(100vh-3rem)] w-full border-0 bg-background"
+    />
+  );
+}
+
+/** Questions and proposals waiting for Abraham, on the Hub's nav entry. */
+function useHubBadge(): ExperimentalBadge | null {
+  const worklog = useWorklog();
+  if (worklog === null || !worklog.available) return null;
+  const questions = worklog.toConfirm.length + worklog.proposals;
+  if (questions === 0) return null;
+  return {
+    count: questions,
+    tone: "critical",
+    label: `${questions} question${questions === 1 ? "" : "s"} waiting`,
+  };
+}
+
 export default definePluginApp((app) => {
+  app.slots.navPanel({
+    id: "hub",
+    title: "Hub",
+    icon: "ListTodo",
+    path: "hub",
+    component: HubPanel,
+    experimental_useBadge: useHubBadge,
+  });
   app.slots.experimental_threadList({
     id: "today",
     title: "Today",
