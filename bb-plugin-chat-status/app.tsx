@@ -638,9 +638,23 @@ function ForMeCard({
     nav.toCompose({ projectId: worklogProjectId, focusPrompt: true });
     onNavigate();
   };
-  // New thread: bb's own compose screen, where you pick the project.
+  // New thread: the compose screen on the project you last worked in outside
+  // the Worklog. Left out, the composer keeps its last pick, which after Ask is
+  // the Worklog; naming it makes the two buttons switch the project both ways.
+  const workProjectId = useMemo(() => {
+    let best: PluginSidebarThread | undefined;
+    for (const thread of threads) {
+      if (thread.isHidden || thread.projectId === worklogProjectId) continue;
+      if (!best || thread.latestAttentionAt > best.latestAttentionAt) best = thread;
+    }
+    return best?.projectId;
+  }, [threads, worklogProjectId]);
   const newThread = () => {
-    nav.toCompose({ focusPrompt: true });
+    nav.toCompose(
+      workProjectId
+        ? { projectId: workProjectId, focusPrompt: true }
+        : { focusPrompt: true },
+    );
     onNavigate();
   };
   const today = threads.find((thread) => thread.id === worklog.todayThread);
